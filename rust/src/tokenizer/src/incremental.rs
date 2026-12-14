@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::ops::Range;
+
 use crate::{Result, Tokenizer};
 
 mod attribution;
@@ -13,6 +15,14 @@ pub trait IncrementalDecoder: Send {
     /// Push one generated token and return how many new string bytes were
     /// added.
     fn push_token(&mut self, token_id: u32) -> Result<usize>;
+
+    /// Return the text that pushing `token_id` now would release, without
+    /// pushing it.
+    ///
+    /// Every candidate at one position is previewed on the same history of
+    /// pushed tokens. May finish lazy prompt seeding, which never changes the
+    /// output.
+    fn preview_token(&mut self, token_id: u32) -> Result<String>;
 
     /// Consume any text which is currently ready.
     fn next_chunk(&mut self) -> Option<DecodedText>;
@@ -141,6 +151,26 @@ impl<T: Tokenizer + ?Sized> DecodeStream<'_, T> {
         }
     }
 
+    /// Seed the prefix from the prompt context before the first generated
+    /// token is pushed or previewed.
+    fn ensure_seeded(&mut self) -> Result<()> {
+        if !self.prefix_seeded && !self.ids.is_empty() {
+            self.seed_prefix()?;
+            self.prefix_seeded = true;
+        }
+        Ok(())
+    }
+
+    /// Return the range of `string`, the decode of `self.ids` with one more
+    /// token, that the token releases: the determined text past the prefix,
+    /// or `None` when there is none yet.
+    fn release_range(&self, string: &str) -> Option<Range<usize>> {
+        let prefix_len = self.prefix.len();
+        let end = determined_len(string);
+        // Ensure we split at a utf-8 char boundary.
+        (end > prefix_len).then(|| string.floor_char_boundary(prefix_len)..end)
+    }
+
     /// Seed `self.prefix` from the shortest trailing prompt suffix whose
     /// filtered context is still long enough and whose decoded text has no
     /// U+FFFD. A clean decode means the suffix starts and ends at valid
@@ -179,16 +209,12 @@ fn determined_len(string: &str) -> usize {
 
 impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
     fn push_token(&mut self, token_id: u32) -> Result<usize> {
-        if !self.prefix_seeded && !self.ids.is_empty() {
-            self.seed_prefix()?;
-            self.prefix_seeded = true;
-        }
+        self.ensure_seeded()?;
 
         self.ids.push(token_id);
         let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
-        let prefix_len = self.prefix.len();
-        let determined = determined_len(&string);
-        let produced_text = determined > prefix_len;
+        let release = self.release_range(&string);
+        let produced_text = release.is_some();
 
         // Skipped undefined IDs leave the decoded text unchanged. Check only
         // non-emitting steps to avoid id_to_token's lookup and String allocation
@@ -206,8 +232,8 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
             return Ok(0);
         }
 
-        // Ensure we split at a utf-8 char boundary.
-        let new_chunk = &string[string.floor_char_boundary(prefix_len)..determined];
+        let release = release.expect("text was produced");
+        let new_chunk = &string[release.clone()];
         // Text is released, so the pending group resolves in this push either
         // way; never carry its joint decode into a later push.
         let pending = self.pending_string.take();
@@ -232,7 +258,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
             }
         }
         let new_bytes = new_chunk.len();
-        if determined == string.len() {
+        if release.end == string.len() {
             self.ids.drain(..self.prefix_index);
             self.prefix = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
             self.prefix_index = self.ids.len();
@@ -241,7 +267,7 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
             // own bytes can hold the start, so the window restarts from it when
             // its decode ends in the same incomplete text; otherwise keep the
             // window. Either way a run of such tokens releases each character.
-            let pending = &string[determined..];
+            let pending = &string[release.end..];
             let own = self.tokenizer.decode(&[token_id], self.skip_special_tokens)?;
             if own.ends_with(pending) {
                 self.ids.drain(..self.ids.len() - 1);
@@ -249,11 +275,23 @@ impl<T: Tokenizer + ?Sized> IncrementalDecoder for DecodeStream<'_, T> {
                 self.prefix = own[..own.len() - pending.len()].to_owned();
                 self.pending_string = Some(own);
             } else {
-                self.prefix = string[..determined].to_owned();
+                self.prefix = string[..release.end].to_owned();
                 self.pending_string = Some(string);
             }
         }
         Ok(new_bytes)
+    }
+
+    fn preview_token(&mut self, token_id: u32) -> Result<String> {
+        self.ensure_seeded()?;
+
+        self.ids.push(token_id);
+        let string = self.tokenizer.decode(&self.ids, self.skip_special_tokens);
+        self.ids.pop();
+        let string = string?;
+        Ok(self
+            .release_range(&string)
+            .map_or_else(String::new, |range| string[range].to_owned()))
     }
 
     fn next_chunk(&mut self) -> Option<DecodedText> {
@@ -450,6 +488,7 @@ mod tests {
 
         decoder.push_token(1).unwrap();
         for _ in 0..100 {
+            decoder.preview_token(2).unwrap();
             assert_eq!(decoder.push_token(2).unwrap(), "ធ".len());
         }
         assert!(backend.longest_decode.load(Ordering::Relaxed) <= 3);
